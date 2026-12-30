@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Webcam detection</title>
+<style>
+body{background:#152223;color:#eef5f1;font:18px "Segoe UI",sans-serif;max-width:880px;margin:4vh auto;padding:0 20px}
+h1{font-size:2rem}button{padding:10px 22px;border:0;border-radius:5px;font:inherit;cursor:pointer}
+canvas{display:block;width:100%;height:auto;background:#0d1717}video{display:none}
+</style>
+<h1>Webcam detection</h1>
+<p>Person recognition</p>
+<button id="toggle" disabled>Start camera</button>
+<button id="sound">Enable alarm sound</button>
+<span id="soundStatus" role="status"></span>
+<p id="status" role="status">Loading model...</p>
+<p id="emailStatus" role="status"></p>
+<video autoplay muted playsinline></video><canvas width="640" height="480"></canvas>
+<script src="gate.js"></script><script src="motion.js"></script>
+<script>
+const video = document.querySelector('video');
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d');
+const button = document.querySelector('#toggle');
+const statusLine = document.querySelector('#status');
+const motion = new PersonMotion();
+const sample = document.createElement('canvas');
+const sampleCtx = sample.getContext('2d', {willReadFrequently:true});
+
+function movingPeople(items, time) {
+  sampleCtx.drawImage(snapshot,0,0,sample.width,sample.height);
+  const rgba = sampleCtx.getImageData(0,0,sample.width,sample.height).data;
+  const gray = new Uint8Array(sample.width*sample.height);
+  for (let i=0; i<gray.length; i++)
+    gray[i] = (rgba[4*i]+2*rgba[4*i+1]+rgba[4*i+2])/4;
+  return motion.select(gray,sample.width,sample.height,items,
+    sample.width/canvas.width,sample.height/canvas.height,time);
+}
+let recognition, gallery, stream, generation = 0;
+const detector = new Worker('detector.js');
+const snapshot = document.createElement('canvas');
+const snapshotCtx = snapshot.getContext('2d', {willReadFrequently:true});
+let pending = false;
+let frameVersion = 0;
+let lastDetection = -Infinity;
+let visible = [];
+const soundButton = document.querySelector('#sound');
+const soundStatus = document.querySelector('#soundStatus');
+let audioContext, alarmBuffer, playingAlarm, unknownPresent = false;
+
+function silenceAlarm() {
+  if (playingAlarm) {
+    playingAlarm.stop();
+    playingAlarm = null;
+  }
+}
+
+function ringAlarm() {
+  if (!alarmBuffer || audioContext.state !== 'running' || playingAlarm) return;
+  const source = audioContext.createBufferSource();
+  source.buffer = alarmBuffer;
+  source.connect(audioContext.destination);
+  source.onended = () => {
+    if (playingAlarm === source) playingAlarm = null;
+  };
+  playingAlarm = source;
+  source.start();
+}
+
+soundButton.onclick = async () => {
+  soundButton.disabled = true;
+  try {
+    audioContext ??= new AudioContext();
+    await audioContext.resume();
+    const response = await fetch('audio/unknown-alarm.mpeg');
+    if (!response.ok) throw new Error('Alarm file unavailable');
+    alarmBuffer = await audioContext.decodeAudioData(await response.arrayBuffer());
+    soundStatus.textContent = 'Alarm sound enabled';
+    soundButton.hidden = true;
+    if (unknownPresent) ringAlarm();
+  } catch (error) {
+    soundStatus.textContent = error.message;
+    soundButton.disabled = false;
+  }
+};
+
+const emailStatus = document.querySelector('#emailStatus');
+let emailEnabled = false;
+let recentAlerts = [];
+
+async function emailPhoto(person) {
+  const [x,y,w,h] = person.bbox;
+  const photo = document.createElement('canvas');
+  const scale = Math.min(1, 1280/Math.max(snapshot.width, snapshot.height));
+  photo.width = Math.round(snapshot.width*scale);
+  photo.height = Math.round(snapshot.height*scale);
+  const pctx = photo.getContext('2d');
+  pctx.drawImage(snapshot,0,0,photo.width,photo.height);
+  pctx.strokeStyle = '#ff4040';
+  pctx.lineWidth = 4;
+  pctx.strokeRect(x*scale,y*scale,w*scale,h*scale);
+  emailStatus.textContent = 'Sending photo alert...';
+  try {
+    const body = await new Promise(resolve => photo.toBlob(resolve,'image/jpeg',0.9));
+    if (!body) throw new Error('Could not capture photo');
+    const response = await fetch('/alert',{method:'POST',body});
+    if (!response.ok) throw new Error(response.statusText);
+    emailStatus.textContent = 'Gmail accepted photo alert at ' + new Date().toLocaleTimeString();
+  } catch (error) {
+    emailStatus.textContent = 'Email failed: ' + error.message;
+  }
+}
+
+function updateEmail(predictions) {
+  if (!emailEnabled) return;
+  const now = performance.now();
+  recentAlerts = recentAlerts.filter(track => now-track.time < 5000);
+  const available = new Set(recentAlerts);
+  for (const person of predictions) {
+    const track = [...available].find(t => t.id === person.track.id) ||
+      [...available].find(t => overlap(t.box,person.bbox)>0.3);
+    if (track) {
+      available.delete(track);
+      track.id = person.track.id;
+      track.box = person.bbox;
+      track.time = now;
+    } else {
+      recentAlerts.push({id:person.track.id,box:person.bbox,time:now});
+      emailPhoto(person);
+    }
+  }
+}
+function updateAlarm(predictions) {
+  unknownPresent = predictions.length > 0;
+  if (!unknownPresent) silenceAlarm();
+  else if (predictions.some(item => item.newUnknown)) ringAlarm();
+}
+function boxColor(label) {
+  return '#ff4040';   // every detected person = red
+}
+
+const CHECK_MS = 8000;        // time a new person has to prove who he is
+const KEEP_KNOWN_MS = 30000;  // keep the name after the last face match
+let roomSince = null, lastPeopleTime = 0;
+
+function labelPeople(frame, people, now) {
+  for (const person of people) {
+    const track = person.track;
+    person.label = 'PERSON DETECTED';
+    if (!track.alerted) {        // ring the alarm once for each new person
+      person.newUnknown = true;
+      track.alerted = true;
+    }
+  }
+}
+function stop(message) {
+  generation++;
+  gateController?.abort();
+  gateController = null;
+  motion.reset();
+  recentAlerts = [];
+  unknownPresent = false;
+  silenceAlarm();
+  visible = [];
+  lastDetection = -Infinity;
+  stream?.getTracks().forEach(track => track.stop());
+  stream = null;
+  video.srcObject = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  statusLine.textContent = message;
+  button.textContent = 'Start camera';
+}
+function loadDetector() {
+  return new Promise((resolve,reject) => {
+    detector.onerror = event => reject(new Error(event.message));
+    detector.onmessage = ({data}) => {
+      if (data.error) return reject(new Error(data.error));
+      detector.onmessage = handleDetection;
+      detector.onerror = event => {
+        pending = false;
+        stop(event.message);
+      };
+      resolve();
+    };
+  });
+}
+
+function handleDetection({data}) {
+  pending = false;
+  if (data.token !== generation || data.size !== frameVersion) return;
+  try {
+    if (data.error) throw new Error(data.error);
+    visible = movingPeople(data.detections,lastDetection);
+    labelPeople(snapshot,visible,lastDetection);
+    updateAlarm(visible);
+    updateEmail(visible);
+  } catch (error) {
+    stop(error.message);
+  }
+}
+
+function displayFrame(source,token) {
+  const now = performance.now();
+  ctx.drawImage(source,0,0);
+  // Keep exactly one unannotated snapshot in flight for recognition and email.
+  if (!pending && now-lastDetection >= 160) {
+    snapshotCtx.drawImage(source,0,0);
+    const image = snapshotCtx.getImageData(0,0,snapshot.width,snapshot.height);
+    detector.postMessage({image,token,size:frameVersion},[image.data.buffer]);
+    pending = true;
+    lastDetection = now;
+  }
+  for (const item of visible) {
+    if (now-item.track.time > 1200) continue;
+    const [x,y,w,h] = projectBox(item.track,now);
+    ctx.strokeStyle = boxColor(item.label);
+    ctx.lineWidth = 3;
+    ctx.strokeRect(x,y,w,h);
+    ctx.font = 'bold 18px sans-serif';
+    const top = Math.max(0,y-24);
+    ctx.fillStyle = '#123420';
+    ctx.fillRect(x,top,ctx.measureText(item.label).width+10,24);
+    ctx.fillStyle = 'white';
+    ctx.fillText(item.label + ' #' + item.track.id,x+5,top+18);
+  }
+}
+
+function draw(token) {
+  if (token !== generation) return;
+  try {
+    if (video.readyState < 2) throw new Error('Camera disconnected');
+    displayFrame(video,token);
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => draw(token));
+    else requestAnimationFrame(() => draw(token));
+  } catch (error) { stop(error.message); }
+}
+function resizeFrame(width,height) {
+    frameVersion++;
+    snapshot.width = width;
+    snapshot.height = height;
+    visible = [];
+    canvas.width = width;
+    canvas.height = height;
+    sample.width = GRID_WIDTH;
+    sample.height = Math.max(1,Math.round(GRID_WIDTH*canvas.height/canvas.width));
+    motion.reset();
+}
+button.onclick = async () => {
+  if (stream || gateController) { stop('Camera stopped.'); return; }
+  if (gateMode) {
+    button.textContent = 'Stop camera';
+    button.disabled = false;
+    statusLine.textContent = 'Connecting to Dahua camera...';
+    startGate(++generation);
+    return;
+  }
+  button.disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+    video.srcObject = stream;
+    await video.play();
+    resizeFrame(video.videoWidth,video.videoHeight);
+    button.textContent = 'Stop camera';
+    statusLine.textContent = 'Detecting...';
+    draw(++generation);
+  } catch (error) { stop('Camera unavailable: ' + error.message); }
+  finally { button.disabled = false; }
+};
+async function initialize() {
+  try {
+    if (gateMode) {
+      document.title = 'Dahua gate camera';
+      document.querySelector('h1').textContent = document.title;
+    }
+    emailEnabled = (await fetch('/email-enabled')).status === 200;
+    emailStatus.textContent = emailEnabled ? 'Email alerts enabled' : 'Email off. Start with --email to enable.';
+    await detectorReady;
+    recognition = await import('./faces.mjs');
+    await recognition.initializeFaces();
+    const response = await fetch('gallery.json');
+    if (!response.ok) throw new Error('Reference gallery unavailable.');
+    gallery = await response.json();
+    statusLine.textContent = 'Waiting for camera permission...';
+    await button.onclick();
+  } catch (error) { statusLine.textContent = 'Model failed to load: ' + error.message; }
+}
+const detectorReady = loadDetector();
+initialize();
+</script>
+</html>

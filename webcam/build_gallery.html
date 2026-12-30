@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Build gallery</title>
+<body style="font-family:sans-serif;padding:20px">
+<h2>Build face gallery</h2>
+<p>Name: <input id="name" value="Friend"></p>
+<p>Pictures: <input id="files" type="file" multiple accept="image/*"></p>
+<button id="go">Build</button>
+<p id="download"></p>
+<pre id="log"></pre>
+<script type="module">
+import * as recognition from './faces.mjs';
+const log = t => document.querySelector('#log').textContent += t + '\n';
+
+document.querySelector('#go').onclick = async () => {
+  const name = document.querySelector('#name').value.trim();
+  const files = [...document.querySelector('#files').files];
+  if (!name || !files.length) return log('Type a name and choose pictures.');
+  log('Loading models...');
+  await recognition.initializeFaces();
+
+  let gallery = {};
+  try { gallery = await (await fetch('gallery.json')).json(); } catch {}
+
+  const vectors = [];
+  for (const file of files) {
+    const bitmap = await createImageBitmap(file);
+    const c = document.createElement('canvas');
+    c.width = bitmap.width; c.height = bitmap.height;
+    c.getContext('2d').drawImage(bitmap, 0, 0);
+    const found = recognition.faces(c);
+    if (found.length !== 1) { log(`Skipped (faces found: ${found.length}): ${file.name}`); continue; }
+    const v = recognition.descriptor(c, found[0]);
+    if (!v) { log('Skipped (face too small): ' + file.name); continue; }
+    vectors.push(v);
+  }
+  gallery[name] = vectors;
+  log(`Done. Saved ${vectors.length} faces for ${name}.`);
+
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(gallery)], {type: 'application/json'}));
+  link.download = 'gallery.json';
+  link.textContent = 'Click here to download the new gallery.json';
+  document.querySelector('#download').append(link);
+};
+</script>
+</body>
