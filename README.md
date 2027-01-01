@@ -1,25 +1,68 @@
 # Detection-Sort
 
-A local person-detection and face-recognition security system. It watches a laptop webcam or a Dahua gate camera (RTSP), detects people with YOLO, recognises known faces against a locally built gallery, and sends a Gmail alert with a photo when an **unknown** person is detected.
+A local person-detection security system. A small Python server
+(`run_webcam.py`) serves a browser UI and runs YOLO person detection on
+frames the browser sends it; the browser draws tracked boxes over a laptop
+webcam feed (or an optional Dahua gate camera over RTSP), rings an alarm,
+and can email a photo alert via Gmail when a person is detected.
 
-Everything runs locally: a small Python server serves the browser UI and runs YOLO inference, while face detection/embedding runs in the browser with MediaPipe Tasks Vision.
+> **Important — face recognition is not wired into the live view.** The repo
+> contains face-embedding code (`webcam/faces.mjs`, MediaPipe FaceDetector +
+> a FaceNet-style embedder in `webcam/face/`) and a gallery builder
+> (`webcam/build_gallery.html`), and the live page even loads the face models
+> and `webcam/gallery.json` at startup. But the live labelling code never
+> calls it: **every detected person is labelled `PERSON DETECTED`, treated
+> as unknown, and triggers the alarm and (if enabled) the email alert —
+> including people in the gallery.** There is currently no known/unknown
+> distinction in the live system. Wiring `identify()` into `labelPeople()`
+> in `webcam/index.html` is future work.
 
-## How it works
+## What works today
 
-1. **Person detection (server)** — `run_webcam.py` serves the UI from `webcam/` and exposes a `/detect` endpoint. The browser sends JPEG frames to it; the server runs YOLOv8n (`yolov8n.pt`, confidence 0.25) via Ultralytics/OpenCV and returns bounding boxes.
-2. **Tracking (browser)** — `webcam/motion.js` tracks detected people across frames using box overlap (IoU) and distance, so a fast walker is still matched to the same track.
-3. **Face recognition (browser)** — `webcam/faces.mjs` uses MediaPipe FaceDetector + a FaceNet-style ImageEmbedder (`webcam/face/`) to produce a face descriptor, which is compared against the known-face gallery (`webcam/gallery.json`, built with `webcam/build_gallery.html`).
-4. **Unknown-person alert** — if a detected person is not recognised, the browser posts a photo to `/alert` and the server emails it via Gmail SMTP (`gmail_settings.py`), with the camera name and a Pakistan-time timestamp.
-5. **Gate camera (optional)** — with `--dahua`, `dahua.py` pulls the Dahua camera's RTSP stream through FFmpeg (via `imageio-ffmpeg`), converts it to an MJPEG frame pipe, and serves the latest frame to the browser. Only the newest frame is kept, so a slow laptop never replays old footage.
+- **Person detection (server)** — the browser posts JPEG frames to `/detect`;
+  `run_webcam.py` runs YOLOv8n (`yolov8n.pt`, confidence 0.25) via
+  Ultralytics/OpenCV and returns bounding boxes.
+- **Motion gating + tracking (browser)** — `webcam/motion.js` only keeps
+  people who are actually moving (frame differencing) and tracks them across
+  frames with IoU + distance matching.
+- **Alarm** — `webcam/index.html` plays `webcam/audio/unknown-alarm.mpeg`
+  once per newly detected person (after clicking *Enable alarm sound*).
+- **Email alerts (optional)** — the browser posts a boxed photo to `/alert`;
+  the server sends it via Gmail SMTP with a Pakistan-time timestamp.
+  De-duplicated per track for a few seconds in the browser.
+- **Gate camera (optional)** — with `--dahua`, `dahua.py` pulls the camera's
+  RTSP stream through FFmpeg (via `imageio-ffmpeg`) as an MJPEG pipe and the
+  browser (`webcam/gate.js`) keeps only the latest frame.
+- **Gallery builder (standalone)** — `webcam/build_gallery.html` builds a
+  `gallery.json` of face embeddings from photos, and `temp.py` crops the
+  largest person from each photo in `images/` into `known_crops/` using
+  YOLO11n. These prepare data for the (not yet wired) recognition step.
 
-## Setup
+## Stack
+
+Python (`ultralytics`, `opencv-python`, `imageio-ffmpeg` — see
+`requirements.txt`), vanilla JS in the browser, MediaPipe Tasks Vision
+models/WASM vendored under `webcam/face/`. Email credential saving uses
+Windows DPAPI, so that path is Windows-only.
+
+## Setup and run
 
 ```bash
 pip install -r requirements.txt
 python run_webcam.py
 ```
 
-This opens the detection page in your browser (`http://127.0.0.1:<port>/`). Click **Start camera** and allow webcam access.
+This loads YOLO, starts a local server on a random port, and opens the
+detection page in your browser. Click **Start camera** and allow webcam
+access.
+
+**Fresh-clone caveat:** the live page fetches `webcam/gallery.json` at
+startup and fails to initialise ("Reference gallery unavailable", camera
+button stays disabled) if it is missing — and that file is git-ignored, so a
+fresh clone does not have it, even though the live view never uses the
+gallery. To run from a fresh clone, first create `webcam/gallery.json`
+(e.g. build one with `webcam/build_gallery.html`, or save an empty `{}`
+JSON object there).
 
 ### Email alerts
 
@@ -29,55 +72,58 @@ python run_webcam.py --setup-email    # set/replace saved Gmail credentials
 python run_webcam.py --no-email       # disable alerts for this run
 ```
 
-Gmail credentials can also be supplied through a `.env` file (`GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD` — use a Gmail **app password**, not your account password). Saved credentials are stored encrypted with Windows DPAPI in `.gmail.dpapi`. Both `.env` and `.gmail.dpapi*` are git-ignored — never commit them.
+Credentials come from a `.env` file (`GMAIL_ADDRESS`,
+`GMAIL_APP_PASSWORD` — a Gmail **app password**, not the account password)
+and are then stored DPAPI-encrypted in `.gmail.dpapi`. The alert recipient
+defaults to a hardcoded address (`RECIPIENT` in `run_webcam.py`); change it
+before use. For the gate camera, `GATE_RECEIVER` in `.env` overrides it.
 
 ### Dahua gate camera
 
-Create a `.env` file in the project root:
-
-```ini
-CAMERA_PASSWORD=your-camera-password
-CAMERA_USERNAME=admin
-CAMERA_IP=192.168.1.108
-CAMERA_PORT=554
-CAMERA_CHANNEL=1
-CAMERA_SUBTYPE=1
-GATE_RECEIVER=alerts@example.com
-```
-
-Then run:
+Create `.env` in the project root with `CAMERA_PASSWORD` (required),
+`CAMERA_USERNAME`, `CAMERA_IP`, `CAMERA_PORT`, `CAMERA_CHANNEL`,
+`CAMERA_SUBTYPE`, and optionally `GATE_RECEIVER`, then:
 
 ```bash
 python run_webcam.py --dahua
 ```
 
-## Building the known-face gallery
+## Environment variables (names only)
 
-Open `webcam/build_gallery.html` through the running server, enter a person's name, choose several clear photos of them, and build/download the updated `gallery.json` into `webcam/`. `webcam/tidy_gallery.py` is a small helper for merging/renaming gallery entries.
+`GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, `GATE_RECEIVER`, `CAMERA_USERNAME`,
+`CAMERA_PASSWORD`, `CAMERA_IP`, `CAMERA_PORT`, `CAMERA_CHANNEL`,
+`CAMERA_SUBTYPE` — all read from a local `.env` file, never commit it.
 
-`temp.py` is a standalone utility that runs YOLO11n (`yolo11n.pt`) over the photos in `images/` and saves the largest detected person from each photo as a crop in `known_crops/` — useful for preparing reference images.
-
-## Project structure
+## Structure
 
 | Path | Purpose |
 | --- | --- |
-| `run_webcam.py` | Local server: serves the UI, YOLO `/detect` endpoint, `/alert` email endpoint, gate-feed streaming |
-| `dahua.py` | Dahua RTSP → FFmpeg MJPEG frame pipe for the gate camera |
-| `gmail_settings.py` | Gmail credential storage (`.env` / Windows DPAPI) |
-| `temp.py` | Utility: crop the largest person from each photo in `images/` into `known_crops/` |
-| `webcam/index.html` | Browser UI: camera view, detection overlay, alarm sound |
-| `webcam/detector.js` | Web worker that posts frames to the server's `/detect` endpoint |
-| `webcam/motion.js` | Person tracking across frames (IoU + distance matching) |
-| `webcam/faces.mjs` | Face detection and embedding (MediaPipe Tasks Vision) |
-| `webcam/gate.js` | Reads the Dahua MJPEG gate feed, keeping only the latest frame |
-| `webcam/build_gallery.html` | Tool to build the known-face gallery from photos |
-| `webcam/face/`, `webcam/model/`, `webcam/audio/` | Face models/WASM, detection model assets, alarm sound |
-| `images/`, `known_crops/` | Reference photos and extracted person crops |
-| `yolov8n.pt`, `yolo11n.pt` | YOLO model weights (server detection / crop utility) |
-| `requirements.txt` | Python dependencies: `ultralytics`, `opencv-python`, `imageio-ffmpeg` |
+| `run_webcam.py` | Local server: UI, YOLO `/detect`, `/alert` email, gate feed |
+| `dahua.py` | Dahua RTSP → FFmpeg MJPEG frame pipe |
+| `gmail_settings.py` | `.env` parsing + DPAPI-encrypted Gmail credentials |
+| `temp.py` | Utility: crop largest person from `images/` into `known_crops/` |
+| `webcam/index.html` | Live UI: camera, overlay, alarm, email trigger |
+| `webcam/detector.js` | Web worker posting frames to `/detect` |
+| `webcam/motion.js` | Motion gating + person tracking |
+| `webcam/gate.js` | Latest-frame reader for the Dahua feed |
+| `webcam/faces.mjs` | Face detection/embedding/identify (**not used live**) |
+| `webcam/build_gallery.html` | Standalone gallery builder |
+| `webcam/tidy_gallery.py` | One-off gallery merge helper (hardcoded names) |
+| `yolov8n.pt`, `yolo11n.pt` | YOLO weights (server detection / crop utility) |
 
-## Notes
+## Limitations / not wired / dead code
 
-- The alert recipient is set by `RECIPIENT` in `run_webcam.py` (or `GATE_RECEIVER` in `.env` for the gate camera).
-- Detection model and confidence are set by `MODEL_PATH` / `CONFIDENCE` in `run_webcam.py`.
-- Reference photos, face crops, and gallery data are personal data — review what you commit to a public repository.
+- Face recognition is built but **not connected** to the live view (see the
+  note at the top). Every person alarms and emails as "unknown".
+- Fresh clones fail at startup without `webcam/gallery.json` (git-ignored).
+- `webcam/coco.min.js`, `webcam/tf.min.js` and `webcam/model/` are leftover
+  TensorFlow.js/COCO-SSD assets from an earlier in-browser detector; nothing
+  loads them now.
+- `gallery backup.json` (repo root) and `webcam/old_gallery.json` are
+  committed face-embedding galleries, and `images/` / `known_crops/` contain
+  personal photos. Review/remove before sharing this repo publicly.
+- The server binds to localhost only and checks the `Origin` header on
+  POSTs; it is a single-user local tool, not a hardened service.
+- Detection model/confidence are constants (`MODEL_PATH`, `CONFIDENCE`) in
+  `run_webcam.py`; the startup log says "YOLO11" but the loaded model is
+  `yolov8n.pt`.
