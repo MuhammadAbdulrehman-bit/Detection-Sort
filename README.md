@@ -17,6 +17,8 @@ and can email a photo alert via Gmail when a person is detected.
 > distinction in the live system. Wiring `identify()` into `labelPeople()`
 > in `webcam/index.html` is future work.
 
+![Webcam detection page (model files not loaded in this capture)](docs/screenshot.svg)
+
 ## What works today
 
 - **Person detection (server)** — the browser posts JPEG frames to `/detect`;
